@@ -9,12 +9,22 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import os
 from html import escape
 from datetime import datetime
 from xml.etree import ElementTree
 
 import requests
 from apprise.decorators import notify
+try:
+    import phonenumbers
+except ImportError:  # pragma: no cover
+    phonenumbers = None
+
+
+# Server-side defaults (set in Docker Compose / container env)
+ENV_DEFAULT_COUNTRY = "HUAWEI_LTE_DEFAULT_COUNTRY"
+ENV_ALLOWED_COUNTRIES = "HUAWEI_LTE_ALLOWED_COUNTRIES"
 
 try:
     # In-tree import when bundled inside apprise/plugins
@@ -35,6 +45,104 @@ except ImportError:  # pragma: no cover
         from apprise.locale import gettext_lazy as _
     except ImportError:
         _ = lambda x: x
+
+
+def _csv_values(value):
+    if value is None:
+        return []
+    if isinstance(value, (list, tuple, set)):
+        raw = []
+        for item in value:
+            raw.extend(str(item).split(","))
+    else:
+        raw = str(value).split(",")
+    return [part.strip() for part in raw if part and str(part).strip()]
+
+
+def _country_calling_code(region):
+    if phonenumbers is None:
+        return ""
+    code = phonenumbers.country_code_for_region((region or "").upper())
+    return str(code) if code else ""
+
+
+def _normalize_allowed_countries(default_country, allowed_countries):
+    countries = [c.upper() for c in _csv_values(allowed_countries)]
+    # Default country is always allowed (for national numbers without country code)
+    countries = [default_country.upper()] + countries
+    return list(dict.fromkeys(countries))
+
+
+def _phone_settings(qsd=None):
+    """
+    Resolve phone normalization settings from container env.
+
+      - HUAWEI_LTE_DEFAULT_COUNTRY (default: CZ)
+      - HUAWEI_LTE_ALLOWED_COUNTRIES (ISO codes, default: only default country)
+    """
+    qsd = qsd or {}
+    default_country = str(
+        qsd.get("default_country")
+        or os.environ.get(ENV_DEFAULT_COUNTRY)
+        or "CZ"
+    ).upper()
+    allowed_raw = qsd.get("allowed_countries")
+    if allowed_raw in (None, ""):
+        allowed_raw = os.environ.get(ENV_ALLOWED_COUNTRIES)
+    allowed_countries = _normalize_allowed_countries(default_country, allowed_raw)
+    return default_country, allowed_countries
+
+
+def _normalize_phone_e164(raw_phone, default_country, allowed_countries):
+    if phonenumbers is None:
+        raise RuntimeError(
+            "phonenumbers library is required (pip install phonenumbers)"
+        )
+    phone = str(raw_phone).strip()
+    if not phone:
+        raise ValueError("Empty phone number")
+
+    has_plus = phone.startswith("+")
+    digits = "".join(ch for ch in phone if ch.isdigit())
+    if not digits:
+        raise ValueError(f"Phone number has no digits: {raw_phone}")
+
+    parsed = None
+    if has_plus:
+        parsed = phonenumbers.parse(f"+{digits}", None)
+    else:
+        # Digits may already include a country calling code of an allowed country
+        # e.g. 420777123456 (CZ) or 79001234567 (RU)
+        prefix_map = []
+        for region in allowed_countries:
+            code = _country_calling_code(region)
+            if code:
+                prefix_map.append((code, region))
+        for code, _region in sorted(prefix_map, key=lambda x: len(x[0]), reverse=True):
+            if digits.startswith(code) and len(digits) > len(code):
+                parsed = phonenumbers.parse(f"+{digits}", None)
+                break
+
+        # Otherwise treat as national number in default country
+        # e.g. 777123456 with DEFAULT_COUNTRY=CZ
+        if parsed is None:
+            parsed = phonenumbers.parse(digits, default_country)
+
+    if not phonenumbers.is_possible_number(parsed):
+        raise ValueError(f"Impossible phone number for region rules: {raw_phone}")
+
+    region = phonenumbers.region_code_for_number(parsed)
+    if not region or region.upper() not in {c.upper() for c in allowed_countries}:
+        raise ValueError(
+            f"Country not allowed ({region or 'unknown'} for {raw_phone}); "
+            f"allowed: {allowed_countries}"
+        )
+
+    e164 = phonenumbers.format_number(parsed, phonenumbers.PhoneNumberFormat.E164)
+    if not e164.startswith("+"):
+        raise ValueError(f"Could not convert number to E.164: {raw_phone}")
+
+    return e164
 
 
 class NotifyHuaweiLTE(NotifyBase):
@@ -74,6 +182,8 @@ class NotifyHuaweiLTE(NotifyBase):
         port=None,
         targets=None,
         verify=True,
+        default_country=None,
+        allowed_countries=None,
         **kwargs,
     ):
         super().__init__(**kwargs)
@@ -82,6 +192,13 @@ class NotifyHuaweiLTE(NotifyBase):
         self.password = password
         self.port = port
         self.verify = self.parse_bool(verify, True)
+        env_country, env_countries = _phone_settings()
+        self.default_country = (default_country or env_country).upper()
+        self.allowed_countries = (
+            _normalize_allowed_countries(self.default_country, allowed_countries)
+            if allowed_countries not in (None, "")
+            else env_countries
+        )
         self.targets = [str(t).strip() for t in (targets or []) if str(t).strip()]
 
     def _xml_text(self, xml_text, *tags):
@@ -202,7 +319,22 @@ class NotifyHuaweiLTE(NotifyBase):
                 token = self._login(session, base_url, token)
 
                 failures = 0
-                for phone in self.targets:
+                for raw_phone in self.targets:
+                    try:
+                        phone = _normalize_phone_e164(
+                            raw_phone,
+                            default_country=self.default_country,
+                            allowed_countries=self.allowed_countries,
+                        )
+                    except Exception as exc:
+                        failures += 1
+                        self.logger.warning(
+                            "Huawei LTE plugin: invalid phone '%s': %s",
+                            raw_phone,
+                            exc,
+                        )
+                        continue
+
                     if not self._send_sms(session, base_url, token, phone, message):
                         failures += 1
                         self.logger.warning(
@@ -266,6 +398,9 @@ class NotifyHuaweiLTE(NotifyBase):
 
         results["targets"] = list(dict.fromkeys(targets))
         results["verify"] = NotifyHuaweiLTE.parse_bool(qsd.get("verify"), True)
+        default_country, allowed_countries = _phone_settings(qsd)
+        results["default_country"] = default_country
+        results["allowed_countries"] = allowed_countries
 
         return results
 
@@ -410,6 +545,7 @@ def huawei_lte_notify(body, title="", notify_type=None, meta=None, *args, **kwar
     qsd = meta.get("qsd") or {}
     verify = str(qsd.get("verify", "yes")).lower() not in {"0", "no", "false", "off"}
     secure = str(meta.get("schema", "")).lower() == "huaweiltes"
+    default_country, allowed_countries = _phone_settings(qsd)
 
     targets = _meta_targets(meta)
     if not targets:
@@ -417,7 +553,15 @@ def huawei_lte_notify(body, title="", notify_type=None, meta=None, *args, **kwar
 
     message = body if not title else f"{title}\n{body}"
 
-    for phone in targets:
+    for raw_phone in targets:
+        try:
+            phone = _normalize_phone_e164(
+                raw_phone,
+                default_country=default_country,
+                allowed_countries=allowed_countries,
+            )
+        except Exception:
+            return False
         if not _post_sms(
             host=host,
             user=user,

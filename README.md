@@ -9,44 +9,90 @@ This plugin was created to mirror the practical behavior of Home Assistant `noti
 - Send SMS through Huawei HiLink API endpoint: `/api/sms/send-sms`
 - Optional modem login (`user` / `password`)
 - Multiple target numbers in one URL
+- E.164 normalization using `phonenumbers`
+- Country rules configured via **container env** (ISO country codes, not dial prefixes)
 - Supports both HTTP and HTTPS schemas:
-  - `huawei_lte://` (HTTP)
-  - `huawei_ltes://` (HTTPS)
+  - `huaweilte://` (HTTP)
+  - `huaweiltes://` (HTTPS)
 
 ## File
 
 - Plugin file: `huawei_lte.py`
 - Main class: `NotifyHuaweiLTE`
 
+## Country rules (env)
+
+Set these once on the Apprise container:
+
+| Variable | Default | Description |
+|---|---|---|
+| `HUAWEI_LTE_DEFAULT_COUNTRY` | `CZ` | ISO country for national numbers without country code |
+| `HUAWEI_LTE_ALLOWED_COUNTRIES` | *(empty)* | Extra allowed ISO countries (comma-separated). Default country is always allowed. |
+
+Example:
+
+```yaml
+environment:
+  - HUAWEI_LTE_DEFAULT_COUNTRY=CZ
+  - HUAWEI_LTE_ALLOWED_COUNTRIES=RU
+```
+
+Effective allow-list becomes: `CZ,RU`.
+
+Then these numbers are all valid:
+
+| Input | Result |
+|---|---|
+| `+79001234567` | `+79001234567` |
+| `79001234567` | `+79001234567` |
+| `+420777123456` | `+420777123456` |
+| `420777123456` | `+420777123456` |
+| `777123456` | `+420777123456` (national, via default `CZ`) |
+
+Clean URLs:
+
+```text
+huaweilte://192.168.8.1/777123456
+huaweilte://192.168.8.1/79001234567
+huaweilte://192.168.8.1/+420777123456
+```
+
 ## URL Formats
 
 ### Basic (no login)
 
-`huawei_lte://192.168.8.1/+1234567890`
+`huaweilte://192.168.8.1/777123456`
 
 ### With login
 
-`huawei_lte://admin:password@192.168.8.1/+1234567890`
+`huaweilte://admin:password@192.168.8.1/777123456`
 
 ### Multiple targets in path
 
-`huawei_lte://admin:password@192.168.8.1/+1234567890/+10987654321`
+`huaweilte://admin:password@192.168.8.1/777123456/79001234567`
 
 ### Multiple targets via query
 
-`huawei_lte://admin:password@192.168.8.1?to=+1234567890,+10987654321`
+`huaweilte://admin:password@192.168.8.1?to=777123456,79001234567`
 
 ### Optional explicit port
 
-`huawei_lte://admin:password@192.168.8.1:80/+1234567890`
+`huaweilte://admin:password@192.168.8.1:80/777123456`
 
 ### Disable TLS certificate verification (HTTPS)
 
-`huawei_ltes://admin:password@192.168.8.1/+1234567890?verify=no`
+`huaweiltes://admin:password@192.168.8.1/777123456?verify=no`
 
-## How to Load in Apprise
+## How to Load in Apprise API
 
-You can load this plugin as an external custom plugin.
+```yaml
+environment:
+  - APPRISE_PLUGIN_PATHS=/plugin
+  - HUAWEI_LTE_DEFAULT_COUNTRY=CZ
+  - HUAWEI_LTE_ALLOWED_COUNTRIES=RU
+volumes:
+  - /path/to/huawei_lte.py:/plugin/huawei_lte.py:ro
+```
 
 ### CLI example
 
@@ -55,7 +101,7 @@ apprise \
   --plugin-path /path/to/huawei_lte.py \
   --title "LTE Alert" \
   --body "Internet connection is down" \
-  "huawei_lte://admin:password@192.168.8.1/+1234567890"
+  "huaweilte://admin:password@192.168.8.1/777123456"
 ```
 
 ### Python API example
@@ -66,7 +112,7 @@ from apprise import Apprise, AppriseAsset
 asset = AppriseAsset(plugin_paths="/path/to/huawei_lte.py")
 apobj = Apprise(asset=asset)
 
-apobj.add("huawei_lte://admin:password@192.168.8.1/+1234567890")
+apobj.add("huaweilte://admin:password@192.168.8.1/777123456")
 ok = apobj.notify(
     title="LTE Alert",
     body="Internet connection is down",
@@ -84,6 +130,7 @@ The plugin composes SMS text as:
 ## Notes
 
 - Some Huawei firmware variants may differ in authentication/token behavior.
+- This plugin uses the `phonenumbers` library for E.164 normalization (`pip install phonenumbers`).
 - If sending fails, verify:
   - modem IP/port
   - user/password
