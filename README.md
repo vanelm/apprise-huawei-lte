@@ -83,6 +83,48 @@ huaweilte://192.168.8.1/+420777123456
 
 `huaweiltes://admin:password@192.168.8.1/777123456?verify=no`
 
+## Dependency: `phonenumbers`
+
+The plugin needs the Python package `phonenumbers`.
+
+A one-off install inside a running container is temporary and disappears on recreate/update:
+
+```bash
+docker exec -it apprise pip install phonenumbers
+```
+
+### Recommended: custom image (survives updates)
+
+```dockerfile
+FROM caronc/apprise:latest
+RUN pip install --no-cache-dir phonenumbers
+```
+
+```yaml
+services:
+  apprise:
+    build: .
+    # keep your existing env/volumes
+```
+
+Then:
+
+```bash
+docker compose build --no-cache apprise
+docker compose up -d apprise
+```
+
+### Alternative: install on every container start
+
+Only if you do not want a custom image. Do **not** call `/entrypoint.sh` (it does not exist in this image):
+
+```yaml
+command: >
+  sh -c "pip install --no-cache-dir phonenumbers && exec apprise-api"
+```
+
+Slower startups; needs network access to PyPI.
+
 ## How to Load in Apprise API
 
 ```yaml
@@ -93,6 +135,9 @@ environment:
 volumes:
   - /path/to/huawei_lte.py:/plugin/huawei_lte.py:ro
 ```
+
+Mount the plugin into `/plugin` and set `APPRISE_PLUGIN_PATHS` (Apprise API).  
+CLI Apprise uses `APPRISE_PLUGIN_PATH` / `--plugin-path` instead.
 
 ### CLI example
 
@@ -130,7 +175,6 @@ The plugin composes SMS text as:
 ## Notes
 
 - Some Huawei firmware variants may differ in authentication/token behavior.
-- This plugin uses the `phonenumbers` library for E.164 normalization (`pip install phonenumbers`).
 - If sending fails, verify:
   - modem IP/port
   - user/password
