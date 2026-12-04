@@ -1,0 +1,433 @@
+"""
+Apprise custom plugin for Huawei LTE HiLink SMS sending.
+
+Example:
+  huawei_lte://admin:password@192.168.8.1/+49123456789/+49987654321
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+from html import escape
+from datetime import datetime
+from xml.etree import ElementTree
+
+import requests
+from apprise.decorators import notify
+
+try:
+    # In-tree import when bundled inside apprise/plugins
+    from .base import NotifyBase
+    from ..common import NotifyType
+    from ..locale import gettext_lazy as _
+except ImportError:  # pragma: no cover
+    # External plugin import path (loaded via --plugin-path or APPRISE_PLUGIN_PATH)
+    from apprise.plugins.base import NotifyBase
+
+    try:
+        from apprise.common import NotifyType
+    except ImportError:
+        class NotifyType:
+            INFO = "info"
+
+    try:
+        from apprise.locale import gettext_lazy as _
+    except ImportError:
+        _ = lambda x: x
+
+
+class NotifyHuaweiLTE(NotifyBase):
+    """
+    Send SMS notifications through Huawei HiLink LTE modems.
+    """
+
+    service_name = _("Huawei LTE SMS")
+    service_url = "https://www.huawei.com"
+    protocol = "huaweilte"
+    secure_protocol = "huaweiltes"
+    setup_url = "https://github.com/caronc/apprise/wiki/Notify_Custom"
+
+    # HiLink is local-only, so disable warning-level throttling
+    request_rate_per_sec = 0
+
+    templates = (
+        "{schema}://{host}",
+        "{schema}://{host}/{targets}",
+        "{schema}://{user}:{password}@{host}",
+        "{schema}://{user}:{password}@{host}/{targets}",
+        "{schema}://{user}:{password}@{host}:{port}/{targets}",
+    )
+
+    template_kwargs = {
+        "to": {
+            "name": _("Target phone number"),
+            "prefix": "+",
+        },
+    }
+
+    def __init__(
+        self,
+        host,
+        user=None,
+        password=None,
+        port=None,
+        targets=None,
+        verify=True,
+        **kwargs,
+    ):
+        super().__init__(**kwargs)
+        self.host = host
+        self.user = user
+        self.password = password
+        self.port = port
+        self.verify = self.parse_bool(verify, True)
+        self.targets = [str(t).strip() for t in (targets or []) if str(t).strip()]
+
+    def _xml_text(self, xml_text, *tags):
+        root = ElementTree.fromstring(xml_text)
+        for tag in tags:
+            node = root.find(tag)
+            if node is not None and node.text is not None:
+                return node.text
+        return None
+
+    def _build_base_url(self):
+        schema = "https" if self.protocol == self.secure_protocol else "http"
+        if self.port:
+            return f"{schema}://{self.host}:{self.port}"
+        return f"{schema}://{self.host}"
+
+    def _token_and_session(self, session, base_url):
+        response = session.get(
+            f"{base_url}/api/webserver/SesTokInfo",
+            timeout=10,
+            verify=self.verify,
+        )
+        response.raise_for_status()
+        token = self._xml_text(response.text, "TokInfo")
+        session_id = self._xml_text(response.text, "SesInfo")
+        if not token or not session_id:
+            raise RuntimeError("Missing token/session from /api/webserver/SesTokInfo")
+        return token, session_id
+
+    def _login(self, session, base_url, token):
+        if not self.user or not self.password:
+            return token
+
+        pwd_b64_sha = base64.b64encode(
+            hashlib.sha256(self.password.encode("utf-8")).digest()
+        ).decode("ascii")
+        login_digest = base64.b64encode(
+            hashlib.sha256(f"{self.user}{pwd_b64_sha}{token}".encode("utf-8")).digest()
+        ).decode("ascii")
+
+        payload = (
+            "<?xml version='1.0' encoding='UTF-8'?>"
+            "<request>"
+            f"<Username>{self.user}</Username>"
+            f"<Password>{login_digest}</Password>"
+            "<password_type>4</password_type>"
+            "</request>"
+        )
+
+        response = session.post(
+            f"{base_url}/api/user/login",
+            data=payload.encode("utf-8"),
+            headers={
+                "Content-Type": "application/xml",
+                "__RequestVerificationToken": token,
+            },
+            timeout=10,
+            verify=self.verify,
+        )
+        response.raise_for_status()
+
+        # Huawei typically rotates token after login
+        new_token = (
+            response.headers.get("__RequestVerificationTokenone")
+            or response.headers.get("__RequestVerificationToken")
+            or token
+        )
+
+        body = response.text.strip().lower()
+        if "<error>" in body:
+            raise RuntimeError(f"Login rejected by modem: {response.text}")
+
+        return new_token
+
+    def _send_sms(self, session, base_url, token, phone, text):
+        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        payload = (
+            "<?xml version='1.0' encoding='UTF-8'?>"
+            "<request>"
+            "<Index>-1</Index>"
+            f"<Phones><Phone>{phone}</Phone></Phones>"
+            "<Sca></Sca>"
+            f"<Content>{escape(text)}</Content>"
+            f"<Length>{len(text)}</Length>"
+            "<Reserved>1</Reserved>"
+            f"<Date>{now}</Date>"
+            "</request>"
+        )
+
+        response = session.post(
+            f"{base_url}/api/sms/send-sms",
+            data=payload.encode("utf-8"),
+            headers={
+                "Content-Type": "application/xml",
+                "__RequestVerificationToken": token,
+            },
+            timeout=10,
+            verify=self.verify,
+        )
+        response.raise_for_status()
+        body = response.text.strip().lower()
+        return "<ok" in body or "<response>ok</response>" in body or "<success>0</success>" in body
+
+    def send(self, body, title="", notify_type=NotifyType.INFO, **kwargs):
+        self.throttle()
+
+        if not self.targets:
+            self.logger.warning("Huawei LTE plugin: no target phone numbers specified")
+            return False
+
+        message = body if not title else f"{title}\n{body}"
+        base_url = self._build_base_url()
+
+        try:
+            with requests.Session() as session:
+                token, session_cookie = self._token_and_session(session, base_url)
+                session.headers.update({"Cookie": session_cookie})
+                token = self._login(session, base_url, token)
+
+                failures = 0
+                for phone in self.targets:
+                    if not self._send_sms(session, base_url, token, phone, message):
+                        failures += 1
+                        self.logger.warning(
+                            "Huawei LTE plugin: failed to send SMS to %s", phone
+                        )
+
+                return failures == 0
+
+        except Exception as exc:  # pragma: no cover
+            self.logger.warning("Huawei LTE plugin error: %s", exc)
+            return False
+
+    def url(self, privacy=False, *args, **kwargs):
+        params = self.url_parameters(privacy=privacy, *args, **kwargs)
+        params.update({"verify": "yes" if self.verify else "no"})
+
+        auth = ""
+        if self.user:
+            auth += self.pprint(self.user, privacy, safe="")
+            if self.password is not None:
+                auth += ":" + self.pprint(self.password, privacy, safe="")
+            auth += "@"
+
+        targets = "/".join(self.quote(t, safe="+") for t in self.targets)
+        host = self.host if not self.port else f"{self.host}:{self.port}"
+        suffix = f"/{targets}" if targets else ""
+
+        return f"{self.protocol}://{auth}{host}{suffix}?{self.urlencode(params)}"
+
+    @staticmethod
+    def parse_url(url):
+        results = NotifyBase.parse_url(url)
+        if not results:
+            return results
+
+        results["host"] = results.get("host")
+        results["user"] = NotifyHuaweiLTE.unquote(results.get("user"))
+        results["password"] = NotifyHuaweiLTE.unquote(results.get("password"))
+        results["port"] = results.get("port")
+
+        # targets can be passed as path parts: .../num1/num2
+        targets = []
+        path = results.get("fullpath", "").strip("/")
+        if path:
+            targets.extend([NotifyHuaweiLTE.unquote(x) for x in path.split("/") if x])
+
+        # and/or query arg(s): ?to=+123,+456
+        qsd = results.get("qsd", {})
+        to_entries = qsd.get("to")
+        if to_entries:
+            if isinstance(to_entries, str):
+                to_entries = [to_entries]
+            for entry in to_entries:
+                targets.extend(
+                    [
+                        NotifyHuaweiLTE.unquote(x.strip())
+                        for x in str(entry).split(",")
+                        if x.strip()
+                    ]
+                )
+
+        results["targets"] = list(dict.fromkeys(targets))
+        results["verify"] = NotifyHuaweiLTE.parse_bool(qsd.get("verify"), True)
+
+        return results
+
+    @property
+    def url_identifier(self):
+        return (
+            self.protocol,
+            self.host,
+            self.port,
+            tuple(self.targets),
+        )
+
+    def __len__(self):
+        return max(1, len(self.targets))
+
+
+# Compatibility aliases for Apprise custom plugin loaders that derive
+# class names from module names differently.
+class NotifyHuaweiLte(NotifyHuaweiLTE):
+    pass
+
+
+class NotifyHuawei_lte(NotifyHuaweiLTE):
+    pass
+
+
+class NotifyHuaweilte(NotifyHuaweiLTE):
+    pass
+
+
+def _meta_targets(meta):
+    targets = []
+    fullpath = (meta or {}).get("fullpath") or ""
+    path = fullpath.strip("/")
+    if path:
+        targets.extend([part for part in path.split("/") if part])
+
+    qsd = (meta or {}).get("qsd") or {}
+    to_entries = qsd.get("to")
+    if to_entries:
+        if isinstance(to_entries, str):
+            to_entries = [to_entries]
+        for entry in to_entries:
+            targets.extend([p.strip() for p in str(entry).split(",") if p.strip()])
+
+    # keep order, remove duplicates
+    return list(dict.fromkeys(targets))
+
+
+def _post_sms(host, user, password, port, secure, verify, phone, text):
+    scheme = "https" if secure else "http"
+    base_url = f"{scheme}://{host}:{port}" if port else f"{scheme}://{host}"
+
+    with requests.Session() as session:
+        tok_resp = session.get(
+            f"{base_url}/api/webserver/SesTokInfo", timeout=10, verify=verify
+        )
+        tok_resp.raise_for_status()
+
+        root = ElementTree.fromstring(tok_resp.text)
+        token = root.findtext("TokInfo")
+        ses = root.findtext("SesInfo")
+        if not token or not ses:
+            raise RuntimeError("Missing TokInfo/SesInfo")
+        session.headers.update({"Cookie": ses})
+
+        if user and password:
+            pwd_b64_sha = base64.b64encode(
+                hashlib.sha256(password.encode("utf-8")).digest()
+            ).decode("ascii")
+            login_digest = base64.b64encode(
+                hashlib.sha256(f"{user}{pwd_b64_sha}{token}".encode("utf-8")).digest()
+            ).decode("ascii")
+            login_payload = (
+                "<?xml version='1.0' encoding='UTF-8'?>"
+                "<request>"
+                f"<Username>{user}</Username>"
+                f"<Password>{login_digest}</Password>"
+                "<password_type>4</password_type>"
+                "</request>"
+            )
+            login_resp = session.post(
+                f"{base_url}/api/user/login",
+                data=login_payload.encode("utf-8"),
+                headers={
+                    "Content-Type": "application/xml",
+                    "__RequestVerificationToken": token,
+                },
+                timeout=10,
+                verify=verify,
+            )
+            login_resp.raise_for_status()
+            token = (
+                login_resp.headers.get("__RequestVerificationTokenone")
+                or login_resp.headers.get("__RequestVerificationToken")
+                or token
+            )
+
+        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        payload = (
+            "<?xml version='1.0' encoding='UTF-8'?>"
+            "<request>"
+            "<Index>-1</Index>"
+            f"<Phones><Phone>{phone}</Phone></Phones>"
+            "<Sca></Sca>"
+            f"<Content>{escape(text)}</Content>"
+            f"<Length>{len(text)}</Length>"
+            "<Reserved>1</Reserved>"
+            f"<Date>{now}</Date>"
+            "</request>"
+        )
+        sms_resp = session.post(
+            f"{base_url}/api/sms/send-sms",
+            data=payload.encode("utf-8"),
+            headers={
+                "Content-Type": "application/xml",
+                "__RequestVerificationToken": token,
+            },
+            timeout=10,
+            verify=verify,
+        )
+        sms_resp.raise_for_status()
+        body = sms_resp.text.strip().lower()
+        return (
+            "<ok" in body
+            or "<response>ok</response>" in body
+            or "<success>0</success>" in body
+        )
+
+
+@notify(on="huaweilte", name="Huawei LTE SMS")
+@notify(on="huaweiltes", name="Huawei LTE SMS (HTTPS)")
+def huawei_lte_notify(body, title="", notify_type=None, meta=None, *args, **kwargs):
+    meta = meta or {}
+    host = meta.get("host")
+    if not host:
+        return False
+
+    user = meta.get("user")
+    password = meta.get("password")
+    port = meta.get("port")
+    qsd = meta.get("qsd") or {}
+    verify = str(qsd.get("verify", "yes")).lower() not in {"0", "no", "false", "off"}
+    secure = str(meta.get("schema", "")).lower() == "huaweiltes"
+
+    targets = _meta_targets(meta)
+    if not targets:
+        return False
+
+    message = body if not title else f"{title}\n{body}"
+
+    for phone in targets:
+        if not _post_sms(
+            host=host,
+            user=user,
+            password=password,
+            port=port,
+            secure=secure,
+            verify=verify,
+            phone=phone,
+            text=message,
+        ):
+            return False
+
+    return True
