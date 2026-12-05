@@ -2,7 +2,8 @@
 Apprise custom plugin for Huawei LTE HiLink SMS sending.
 
 Example:
-  huawei_lte://admin:password@192.168.8.1/+49123456789/+49987654321
+  huaweilte://777123456
+  huaweilte://admin:password@/777123456
 """
 
 from __future__ import annotations
@@ -23,8 +24,10 @@ except ImportError:  # pragma: no cover
 
 
 # Server-side defaults (set in Docker Compose / container env)
+ENV_HOST = "HUAWEI_LTE_HOST"
 ENV_DEFAULT_COUNTRY = "HUAWEI_LTE_DEFAULT_COUNTRY"
 ENV_ALLOWED_COUNTRIES = "HUAWEI_LTE_ALLOWED_COUNTRIES"
+DEFAULT_HOST = "192.168.8.1"
 
 try:
     # In-tree import when bundled inside apprise/plugins
@@ -57,6 +60,45 @@ def _csv_values(value):
     else:
         raw = str(value).split(",")
     return [part.strip() for part in raw if part and str(part).strip()]
+
+
+def _default_host():
+    return (os.environ.get(ENV_HOST) or DEFAULT_HOST).strip() or DEFAULT_HOST
+
+
+def _looks_like_phone(value):
+    """True if value is a phone-like token, not an IP/hostname."""
+    s = str(value or "").strip()
+    if not s:
+        return False
+    parts = s.split(".")
+    if len(parts) == 4:
+        try:
+            if all(p.isdigit() and 0 <= int(p) <= 255 for p in parts):
+                return False
+        except ValueError:
+            pass
+    if any(ch.isalpha() for ch in s):
+        return False
+    digits = "".join(ch for ch in s if ch.isdigit())
+    return len(digits) >= 6
+
+
+def _resolve_host_and_targets(url_host, targets):
+    """
+    Modem host comes from HUAWEI_LTE_HOST (default 192.168.8.1).
+
+    If the URL "host" looks like a phone number (huaweilte://777123456),
+    treat it as the first target and use the env modem host.
+    """
+    env_host = _default_host()
+    targets = [str(t).strip() for t in (targets or []) if str(t).strip()]
+    host = (url_host or "").strip()
+    if not host:
+        return env_host, targets
+    if _looks_like_phone(host):
+        return env_host, list(dict.fromkeys([host] + targets))
+    return host, targets
 
 
 def _country_calling_code(region):
@@ -160,9 +202,9 @@ class NotifyHuaweiLTE(NotifyBase):
     request_rate_per_sec = 0
 
     templates = (
-        "{schema}://{host}",
+        "{schema}://{targets}",
         "{schema}://{host}/{targets}",
-        "{schema}://{user}:{password}@{host}",
+        "{schema}://{user}:{password}@{targets}",
         "{schema}://{user}:{password}@{host}/{targets}",
         "{schema}://{user}:{password}@{host}:{port}/{targets}",
     )
@@ -187,7 +229,6 @@ class NotifyHuaweiLTE(NotifyBase):
         **kwargs,
     ):
         super().__init__(**kwargs)
-        self.host = host
         self.user = user
         self.password = password
         self.port = port
@@ -199,7 +240,7 @@ class NotifyHuaweiLTE(NotifyBase):
             if allowed_countries not in (None, "")
             else env_countries
         )
-        self.targets = [str(t).strip() for t in (targets or []) if str(t).strip()]
+        self.host, self.targets = _resolve_host_and_targets(host, targets)
 
     def _xml_text(self, xml_text, *tags):
         root = ElementTree.fromstring(xml_text)
@@ -366,11 +407,10 @@ class NotifyHuaweiLTE(NotifyBase):
 
     @staticmethod
     def parse_url(url):
-        results = NotifyBase.parse_url(url)
+        results = NotifyBase.parse_url(url, verify_host=False)
         if not results:
             return results
 
-        results["host"] = results.get("host")
         results["user"] = NotifyHuaweiLTE.unquote(results.get("user"))
         results["password"] = NotifyHuaweiLTE.unquote(results.get("password"))
         results["port"] = results.get("port")
@@ -396,7 +436,12 @@ class NotifyHuaweiLTE(NotifyBase):
                     ]
                 )
 
-        results["targets"] = list(dict.fromkeys(targets))
+        host, targets = _resolve_host_and_targets(
+            NotifyHuaweiLTE.unquote(results.get("host")),
+            targets,
+        )
+        results["host"] = host
+        results["targets"] = targets
         results["verify"] = NotifyHuaweiLTE.parse_bool(qsd.get("verify"), True)
         default_country, allowed_countries = _phone_settings(qsd)
         results["default_country"] = default_country
@@ -535,10 +580,6 @@ def _post_sms(host, user, password, port, secure, verify, phone, text):
 @notify(on="huaweiltes", name="Huawei LTE SMS (HTTPS)")
 def huawei_lte_notify(body, title="", notify_type=None, meta=None, *args, **kwargs):
     meta = meta or {}
-    host = meta.get("host")
-    if not host:
-        return False
-
     user = meta.get("user")
     password = meta.get("password")
     port = meta.get("port")
@@ -547,8 +588,8 @@ def huawei_lte_notify(body, title="", notify_type=None, meta=None, *args, **kwar
     secure = str(meta.get("schema", "")).lower() == "huaweiltes"
     default_country, allowed_countries = _phone_settings(qsd)
 
-    targets = _meta_targets(meta)
-    if not targets:
+    host, targets = _resolve_host_and_targets(meta.get("host"), _meta_targets(meta))
+    if not host or not targets:
         return False
 
     message = body if not title else f"{title}\n{body}"

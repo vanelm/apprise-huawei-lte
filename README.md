@@ -10,7 +10,7 @@ This plugin was created to mirror the practical behavior of Home Assistant `noti
 - Optional modem login (`user` / `password`)
 - Multiple target numbers in one URL
 - E.164 normalization using `phonenumbers`
-- Country rules configured via **container env** (ISO country codes, not dial prefixes)
+- Modem host and country rules configured via **container env**
 - Supports both HTTP and HTTPS schemas:
   - `huaweilte://` (HTTP)
   - `huaweiltes://` (HTTPS)
@@ -20,12 +20,13 @@ This plugin was created to mirror the practical behavior of Home Assistant `noti
 - Plugin file: `huawei_lte.py`
 - Main class: `NotifyHuaweiLTE`
 
-## Country rules (env)
+## Server settings (env)
 
 Set these once on the Apprise container:
 
 | Variable | Default | Description |
 |---|---|---|
+| `HUAWEI_LTE_HOST` | `192.168.8.1` | Huawei HiLink modem address |
 | `HUAWEI_LTE_DEFAULT_COUNTRY` | `CZ` | ISO country for national numbers without country code |
 | `HUAWEI_LTE_ALLOWED_COUNTRIES` | *(empty)* | Extra allowed ISO countries (comma-separated). Default country is always allowed. |
 
@@ -33,6 +34,7 @@ Example:
 
 ```yaml
 environment:
+  - HUAWEI_LTE_HOST=192.168.8.1
   - HUAWEI_LTE_DEFAULT_COUNTRY=CZ
   - HUAWEI_LTE_ALLOWED_COUNTRIES=RU
 ```
@@ -49,31 +51,35 @@ Then these numbers are all valid:
 | `420777123456` | `+420777123456` |
 | `777123456` | `+420777123456` (national, via default `CZ`) |
 
-Clean URLs:
+Clean URLs (modem host comes from env):
 
 ```text
-huaweilte://192.168.8.1/777123456
-huaweilte://192.168.8.1/79001234567
-huaweilte://192.168.8.1/+420777123456
+huaweilte://777123456
+huaweilte://79001234567
+huaweilte://+420777123456
 ```
 
 ## URL Formats
 
 ### Basic (no login)
 
-`huaweilte://192.168.8.1/777123456`
+`huaweilte://777123456`
 
 ### With login
 
-`huaweilte://admin:password@192.168.8.1/777123456`
+`huaweilte://admin:password@777123456`
 
 ### Multiple targets in path
 
-`huaweilte://admin:password@192.168.8.1/777123456/79001234567`
+`huaweilte://777123456/79001234567`
 
 ### Multiple targets via query
 
-`huaweilte://admin:password@192.168.8.1?to=777123456,79001234567`
+`huaweilte://?to=777123456,79001234567`
+
+### Optional explicit modem host override
+
+`huaweilte://192.168.8.1/777123456`
 
 ### Optional explicit port
 
@@ -81,7 +87,7 @@ huaweilte://192.168.8.1/+420777123456
 
 ### Disable TLS certificate verification (HTTPS)
 
-`huaweiltes://admin:password@192.168.8.1/777123456?verify=no`
+`huaweiltes://777123456?verify=no`
 
 ## Dependency: `phonenumbers`
 
@@ -130,6 +136,7 @@ Slower startups; needs network access to PyPI.
 ```yaml
 environment:
   - APPRISE_PLUGIN_PATHS=/plugin
+  - HUAWEI_LTE_HOST=192.168.8.1
   - HUAWEI_LTE_DEFAULT_COUNTRY=CZ
   - HUAWEI_LTE_ALLOWED_COUNTRIES=RU
 volumes:
@@ -146,7 +153,7 @@ apprise \
   --plugin-path /path/to/huawei_lte.py \
   --title "LTE Alert" \
   --body "Internet connection is down" \
-  "huaweilte://admin:password@192.168.8.1/777123456"
+  "huaweilte://777123456"
 ```
 
 ### Python API example
@@ -157,7 +164,7 @@ from apprise import Apprise, AppriseAsset
 asset = AppriseAsset(plugin_paths="/path/to/huawei_lte.py")
 apobj = Apprise(asset=asset)
 
-apobj.add("huaweilte://admin:password@192.168.8.1/777123456")
+apobj.add("huaweilte://777123456")
 ok = apobj.notify(
     title="LTE Alert",
     body="Internet connection is down",
